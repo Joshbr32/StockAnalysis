@@ -1,7 +1,18 @@
-"""Historical data backfill — run once per symbol to seed the database.
+"""Historical data backfill — seeds the database with years of price history.
 
-Pulls 7 years of daily bars + 2 years of 1-minute bars from Alpaca.
-Idempotent: safe to re-run (upsert on conflict).
+Run once per symbol (or once for the whole watchlist) to populate the
+bars hypertable. Pulls 7 years of daily bars and 2 years of 1-minute bars
+from Alpaca, fetching minute data in 30-day chunks to stay within API
+response limits.
+
+Idempotent: uses ON CONFLICT upserts so re-running is always safe.
+
+Usage:
+    # Single symbol
+    python -m trading.ingestion.backfill NVDA
+
+    # All watchlist symbols
+    python scripts/seed_backfill.py
 """
 
 from datetime import datetime, timedelta, timezone
@@ -14,23 +25,40 @@ from trading.storage.repositories.bars import BarRepository
 
 logger = structlog.get_logger()
 
+# How far back to pull each bar type
+_DAILY_LOOKBACK_YEARS = 7
+_MINUTE_LOOKBACK_YEARS = 2
+# Minute data is fetched in chunks to avoid hitting API response-size limits
+_MINUTE_CHUNK_DAYS = 30
+
 
 def backfill_symbol(
     symbol: str,
     client: AlpacaClient | None = None,
     repo: BarRepository | None = None,
 ) -> dict:
-    """Backfill historical bars for a single symbol.
+    """Backfill all historical bars for a single symbol.
 
-    Returns a summary dict with row counts.
+    Fetches daily bars for the full lookback period in one call, then
+    fetches minute bars in 30-day chunks (Alpaca returns at most ~1M
+    rows per request).
+
+    Args:
+        symbol: Ticker symbol, e.g. "NVDA".
+        client: Alpaca client instance (created if None).
+        repo:   Bar repository instance (created if None).
+
+    Returns:
+        Summary dict: {"symbol": str, "daily": int, "minute": int}
+        with the count of rows upserted for each timeframe.
     """
     client = client or AlpacaClient()
     repo = repo or BarRepository()
     now = datetime.now(timezone.utc)
     summary = {"symbol": symbol, "daily": 0, "minute": 0}
 
-    # --- Daily bars: 7 years ---
-    daily_start = now - timedelta(days=7 * 365)
+    # --- Daily bars: 7 years in a single request ---
+    daily_start = now - timedelta(days=_DAILY_LOOKBACK_YEARS * 365)
     logger.info("backfill_daily_start", symbol=symbol, start=str(daily_start.date()))
 
     try:
@@ -41,14 +69,14 @@ def backfill_symbol(
         logger.error("backfill_daily_failed", symbol=symbol, error=str(e))
 
     # --- Minute bars: 2 years, fetched in monthly chunks ---
-    minute_start = now - timedelta(days=2 * 365)
+    minute_start = now - timedelta(days=_MINUTE_LOOKBACK_YEARS * 365)
     logger.info("backfill_minute_start", symbol=symbol, start=str(minute_start.date()))
 
     chunk_start = minute_start
     total_minute = 0
 
     while chunk_start < now:
-        chunk_end = min(chunk_start + timedelta(days=30), now)
+        chunk_end = min(chunk_start + timedelta(days=_MINUTE_CHUNK_DAYS), now)
         try:
             minute_df = client.get_bars(symbol, "1min", chunk_start, chunk_end)
             if not minute_df.empty:
@@ -57,14 +85,14 @@ def backfill_symbol(
                 logger.info(
                     "backfill_minute_chunk",
                     symbol=symbol,
-                    chunk_start=str(chunk_start.date()),
+                    chunk=str(chunk_start.date()),
                     rows=count,
                 )
         except Exception as e:
             logger.error(
                 "backfill_minute_chunk_failed",
                 symbol=symbol,
-                chunk_start=str(chunk_start.date()),
+                chunk=str(chunk_start.date()),
                 error=str(e),
             )
         chunk_start = chunk_end
@@ -75,7 +103,17 @@ def backfill_symbol(
 
 
 def backfill_all(symbols: list[str] | None = None) -> list[dict]:
-    """Backfill all watchlist symbols. Returns list of summaries."""
+    """Backfill historical bars for all watchlist symbols.
+
+    Creates a single AlpacaClient and BarRepository for the entire run
+    to reuse connections.
+
+    Args:
+        symbols: Override list. Uses settings.watchlist if None.
+
+    Returns:
+        List of per-symbol summary dicts.
+    """
     settings = get_settings()
     symbols = symbols or settings.watchlist
     client = AlpacaClient()
@@ -99,6 +137,6 @@ if __name__ == "__main__":
     import sys
 
     if len(sys.argv) > 1:
-        backfill_symbol(sys.argv[1])
+        backfill_symbol(sys.argv[1].upper())
     else:
         backfill_all()

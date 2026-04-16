@@ -1,7 +1,12 @@
-"""Incremental price refresh — runs every 5 minutes during market hours.
+"""Incremental price refresh — keeps bar data current during market hours.
 
-Fetches bars since last known timestamp and upserts into the database.
-Also triggers indicator recomputation for new bars.
+Three entry points:
+  - refresh_symbol():  Update one symbol's bars since last known timestamp.
+  - refresh_all():     Update all watchlist symbols (called every 5 min).
+  - refresh_eod():     End-of-day daily bar reconciliation (called at close).
+
+The refresh logic overlaps by 5 minutes when fetching new bars to catch
+late-arriving trades that Alpaca may backfill after initial publication.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -14,16 +19,26 @@ from trading.storage.repositories.bars import BarRepository
 
 logger = structlog.get_logger()
 
+# Overlap window to catch late-arriving trade corrections
+_OVERLAP_MINUTES = 5
+# Bootstrap window when no data exists for a symbol
+_BOOTSTRAP_DAYS = 5
+# EOD fetch window (covers weekends + holidays)
+_EOD_LOOKBACK_DAYS = 3
+
 
 def is_market_hours() -> bool:
-    """Check if US equity markets are currently open (rough heuristic)."""
+    """Check if US equity markets are currently open (rough UTC heuristic).
+
+    Uses a simplified check: weekdays between 14:30-21:00 UTC, which
+    corresponds to NYSE hours (9:30 AM - 4:00 PM ET) without DST
+    adjustment. Sufficient for a polling scheduler — not for
+    latency-sensitive logic.
+    """
     now = datetime.now(timezone.utc)
-    # NYSE: 9:30 AM - 4:00 PM ET (14:30 - 21:00 UTC, ignoring DST edge)
-    hour = now.hour
-    weekday = now.weekday()
-    if weekday >= 5:  # Saturday/Sunday
+    if now.weekday() >= 5:  # Saturday=5, Sunday=6
         return False
-    return 14 <= hour <= 21
+    return 14 <= now.hour <= 21
 
 
 def refresh_symbol(
@@ -32,7 +47,17 @@ def refresh_symbol(
     client: AlpacaClient | None = None,
     repo: BarRepository | None = None,
 ) -> int:
-    """Fetch and upsert bars since last known bar for a symbol."""
+    """Fetch and upsert bars newer than the last known bar for a symbol.
+
+    Args:
+        symbol:    Ticker symbol.
+        timeframe: Bar interval to refresh, default "1min".
+        client:    Alpaca client (created if None).
+        repo:      Bar repository (created if None).
+
+    Returns:
+        Number of rows upserted (0 if nothing new or on error).
+    """
     client = client or AlpacaClient()
     repo = repo or BarRepository()
 
@@ -40,11 +65,11 @@ def refresh_symbol(
     now = datetime.now(timezone.utc)
 
     if latest is None:
-        # No data — fetch last 5 days as bootstrap
-        start = now - timedelta(days=5)
+        # No data yet — bootstrap with a short lookback
+        start = now - timedelta(days=_BOOTSTRAP_DAYS)
     else:
-        # Overlap by 5 minutes to catch late-arriving trades
-        start = latest - timedelta(minutes=5)
+        # Overlap to catch late-arriving trade corrections
+        start = latest - timedelta(minutes=_OVERLAP_MINUTES)
 
     try:
         df = client.get_bars(symbol, timeframe, start, now)
@@ -56,38 +81,48 @@ def refresh_symbol(
         return 0
 
 
-def refresh_all(timeframe: str = "1min") -> dict:
-    """Refresh bars for all watchlist symbols. Returns per-symbol counts."""
+def refresh_all(timeframe: str = "1min") -> dict[str, int]:
+    """Refresh bars for all watchlist symbols.
+
+    Reuses a single client and repo for the entire batch to avoid
+    re-creating connections.
+
+    Returns:
+        Dict mapping symbol -> number of rows upserted.
+    """
     settings = get_settings()
     client = AlpacaClient()
     repo = BarRepository()
 
-    results = {}
+    results: dict[str, int] = {}
     for symbol in settings.watchlist:
-        count = refresh_symbol(symbol, timeframe, client=client, repo=repo)
-        results[symbol] = count
+        results[symbol] = refresh_symbol(symbol, timeframe, client=client, repo=repo)
 
     total = sum(results.values())
     logger.info("refresh_all_complete", timeframe=timeframe, total_bars=total)
     return results
 
 
-def refresh_eod() -> dict:
-    """End-of-day refresh — pull full daily bars for reconciliation."""
+def refresh_eod() -> dict[str, int]:
+    """End-of-day daily bar refresh — runs once after market close.
+
+    Pulls the last few days of daily bars to catch any corrections
+    and ensure weekend/holiday gaps don't accumulate.
+
+    Returns:
+        Dict mapping symbol -> number of daily rows upserted.
+    """
     settings = get_settings()
     client = AlpacaClient()
     repo = BarRepository()
-
     now = datetime.now(timezone.utc)
-    start = now - timedelta(days=3)  # 3-day overlap for weekends
+    start = now - timedelta(days=_EOD_LOOKBACK_DAYS)
 
-    results = {}
+    results: dict[str, int] = {}
     for symbol in settings.watchlist:
         try:
             df = client.get_bars(symbol, "1d", start, now)
-            if not df.empty:
-                count = repo.upsert_bars(symbol, "1d", df)
-                results[symbol] = count
+            results[symbol] = repo.upsert_bars(symbol, "1d", df) if not df.empty else 0
         except Exception as e:
             logger.error("eod_refresh_failed", symbol=symbol, error=str(e))
             results[symbol] = 0
